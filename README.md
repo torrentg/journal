@@ -8,16 +8,16 @@ We rely on the filesystem cache (managed by the operating system) to ensure read
 
 Main features:
 
-* Variable length record type
+* Variable length records (up to 4GB per record)
 * Records uniquely identified by a sequential number (seqnum)
-* There are no other indexes other than seqnum
-* Records can be appended and read by seqnum
-* Records cannot be updated or deleted
-* Allows reverting the last entries (rollback)
-* Supports read-write concurrency (multi-thread)
-* Automatic data recovery in case of catastrophic events
+* Indexed exclusively by seqnum
+* Append-only writes and direct reads by seqnum
+* Immutable records (no updates or deletions)
+* Rollback support to revert the latest entries
+* Thread-safe read-write concurrency
+* Automatic crash recovery
 * Minimal memory footprint
-* No dependencies
+* Zero external dependencies
 
 Operation modes:
 

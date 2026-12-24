@@ -1,12 +1,10 @@
 #include "journal.h"
 #include <stdio.h>
 #include <ctype.h>
-#include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <assert.h>
 #include <stdlib.h>
-#include <limits.h>
 #include <string.h>
 #include <pthread.h>
 #include <sys/stat.h>
@@ -921,7 +919,7 @@ static int ldb_open_idx(ldb_impl_t *obj)
 
             if (rc != (ssize_t)sizeof(ldb_record_idx_t))
                 exit_function(LDB_ERR_CORRUPT_IDX);
-                
+
             if (record_n.pos != 0)
                 break;
 
@@ -1760,7 +1758,7 @@ int ldb_open(ldb_impl_t *obj, const char *path, const char *name, int flags)
 
         if (!(flags & LDB_RECOVER))
             exit_function(ret);
-    
+
         if ((ret = ldb_rebuild_idx(obj)) != LDB_OK)
             exit_function(ret);
     }
@@ -2143,6 +2141,86 @@ int ldb_get_meta(ldb_journal_t *obj, char *meta, size_t len)
         return LDB_ERR_CORRUPT_DAT;
 
     return LDB_OK;
+}
+
+/**
+ * Parse and validate the header.
+ *
+ * This is a hidden function for reading journals directly from memory buffers.
+ * To use it, declare it explicitly in the corresponding translation unit.
+ *
+ * @param[in] ptr Pointer to the file data (memory buffer aligned to uintptr_t).
+ * @param[in] len Length of the file data.
+ * @param[out] metadata Pointer to the location where the metadata pointer will be stored (optional, min length = LDB_METADATA_LEN).
+ * 
+ * @return Error code if negative value, 
+ *         header length on success.
+ */
+int64_t ldb_parse_header(const char *ptr, size_t len, char *metadata)
+{
+    if (len < sizeof(ldb_header_dat_t))
+        return (int64_t) LDB_ERR_INVL_DAT;
+
+    ldb_header_dat_t *header = (ldb_header_dat_t *)ptr;
+
+    if (header->magic_number != LDB_DAT_MAGIC_NUMBER)
+        return (int64_t) LDB_ERR_INVL_DAT;
+
+    if (header->format != LDB_FILE_FORMAT)
+        return (int64_t) LDB_ERR_INVL_DAT;
+
+    if (metadata)
+        memcpy(metadata, &header->metadata[0], LDB_METADATA_LEN);
+
+    return (int64_t) sizeof(ldb_header_dat_t);
+}
+
+/**
+ * Parse and validate a record.
+ *
+ * This is a hidden function for reading journal records directly from memory buffers.
+ * To use it, declare it explicitly in the corresponding translation unit.
+ *
+ * @param[in] ptr Pointer to the input data (memory buffer aligned to uintptr_t).
+ * @param[in] len Length of the input data data.
+ * @param[out] entry Pointer to the location where the parsed entry will be stored.
+ *
+ * @return Error code if negative value,
+ *         record length on success.
+ */
+int64_t ldb_parse_record(const char *ptr, size_t len, ldb_entry_t *entry)
+{
+    if (!entry)
+        return (int64_t) LDB_ERR_ARG;
+
+    memset(entry, 0x00, sizeof(ldb_entry_t));
+
+    // Case: truncated record (perhaps due to incomplete write)
+    if (len < sizeof(ldb_record_dat_t))
+        return (int64_t) LDB_ERR_NOT_FOUND;
+
+    ldb_record_dat_t *record = (ldb_record_dat_t *)ptr;
+
+    // Case: zeroized record (end of journal)
+    if (record->seqnum == 0)
+        return (int64_t) LDB_ERR_NOT_FOUND;
+
+    len -= sizeof(ldb_record_dat_t);
+
+    // Case: truncated record (perhaps due to incomplete write)
+    if (len < record->data_len)
+        return (int64_t) LDB_ERR_NOT_FOUND;
+
+    entry->seqnum = record->seqnum;
+    entry->data_len = record->data_len;
+    entry->data = (char *)(ptr + sizeof(ldb_record_dat_t));
+
+    uint32_t checksum = ldb_checksum_entry(entry);
+
+    if (checksum != record->checksum)
+        return (int64_t) LDB_ERR_CHECKSUM;
+
+    return (int64_t)(sizeof(ldb_record_dat_t) + record->data_len);
 }
 
 #undef LDB_FREE_STR
