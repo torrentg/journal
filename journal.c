@@ -61,14 +61,14 @@ typedef struct ldb_impl_t
 } ldb_impl_t;
 
 typedef struct LDB_PACKED ldb_header_dat_t {
-    uint64_t magic_number;
+    char magic_bytes[8];
     uint32_t format;
     uint32_t padding;
     char metadata[LDB_METADATA_LEN];
 } ldb_header_dat_t;
 
 typedef struct LDB_PACKED ldb_header_idx_t {
-    uint64_t magic_number;
+    char magic_bytes[8];
     uint32_t format;
     uint32_t padding;
     uint64_t first_seqnum;
@@ -325,6 +325,33 @@ static int ldb_init(ldb_impl_t *obj, const char *path, const char *name, int fla
     return LDB_OK;
 }
 
+int64_t ldb_write_header_dat(FILE *fp, const char *metadata, size_t metadata_len)
+{
+    if (!fp || ferror(fp))
+        return LDB_ERR_ARG;
+
+    if (metadata && metadata_len > LDB_METADATA_LEN)
+        return LDB_ERR_ARG;
+
+    ldb_header_dat_t header = {
+        .magic_bytes = {0},
+        .format = LDB_FILE_FORMAT,
+        .padding = 0,
+        .metadata = {0}
+    };
+
+    assert(sizeof(header.magic_bytes) == sizeof(LDB_MAGIC_BYTES_DAT) - 1);
+    memcpy(header.magic_bytes, LDB_MAGIC_BYTES_DAT, sizeof(header.magic_bytes));
+
+    if (metadata && metadata_len > 0)
+        memcpy(header.metadata, metadata, metadata_len);
+
+    if (fwrite(&header, sizeof(ldb_header_dat_t), 1, fp) != 1)
+        return LDB_ERR_WRITE_DAT;
+
+    return sizeof(ldb_header_dat_t);
+}
+
 static bool ldb_create_dat(const char *path)
 {
     assert(path);
@@ -335,14 +362,7 @@ static bool ldb_create_dat(const char *path)
     if (fp == NULL)
         return false;
 
-    ldb_header_dat_t header = {
-        .magic_number = LDB_DAT_MAGIC_NUMBER,
-        .format = LDB_FILE_FORMAT,
-        .padding = 0,
-        .metadata = {0}
-    };
-
-    if (fwrite(&header, sizeof(ldb_header_dat_t), 1, fp) != 1)
+    if (ldb_write_header_dat(fp, NULL, 0) <= 0)
         ret = false;
 
     if (fclose(fp) != 0)
@@ -362,11 +382,14 @@ static bool ldb_create_idx(const char *path)
         return false;
 
     ldb_header_idx_t header = {
-        .magic_number = LDB_IDX_MAGIC_NUMBER,
+        .magic_bytes = {0},
         .format = LDB_FILE_FORMAT,
         .padding = 0,
         .first_seqnum = 0
     };
+
+    assert(sizeof(header.magic_bytes) == sizeof(LDB_MAGIC_BYTES_IDX) - 1);
+    memcpy(header.magic_bytes, LDB_MAGIC_BYTES_IDX, sizeof(header.magic_bytes));
 
     if (fwrite(&header, sizeof(ldb_header_idx_t), 1, fp) != 1)
         ret = false;
@@ -544,7 +567,7 @@ static uint32_t ldb_checksum_record(ldb_record_dat_t *record)
     return checksum;
 }
 
-static uint32_t ldb_checksum_entry(ldb_entry_t *entry)
+static uint32_t ldb_checksum_entry(const ldb_entry_t *entry)
 {
     uint32_t checksum = 0;
 
@@ -555,6 +578,41 @@ static uint32_t ldb_checksum_entry(ldb_entry_t *entry)
         checksum = ldb_crc32((const char *)entry->data, entry->data_len, checksum);
 
     return checksum;
+}
+
+int64_t ldb_write_record_dat(FILE *fp, const ldb_entry_t *entry)
+{
+    if (!fp || ferror(fp) || !entry)
+        return LDB_ERR_ARG;
+
+    if (entry->data_len != 0 && entry->data == NULL)
+        return LDB_ERR_NODATA;
+
+    ldb_record_dat_t record = {
+        .seqnum = entry->seqnum,
+        .data_len = entry->data_len,
+        .checksum = ldb_checksum_entry(entry)
+    };
+
+    // Write the record header
+    if (fwrite(&record, 1, sizeof(ldb_record_dat_t), fp) != sizeof(ldb_record_dat_t))
+        return LDB_ERR_WRITE_DAT;
+
+    if (!record.data_len)
+        return sizeof(ldb_record_dat_t);
+
+    // Write the record data
+    if (fwrite(entry->data, 1, entry->data_len, fp) != entry->data_len)
+        return LDB_ERR_WRITE_DAT;
+
+    // Write the padding after the record data
+    const char zeros[sizeof(uintptr_t)] = {0};
+    size_t padding = ldb_padding(entry->data_len);
+
+    if (padding && fwrite(zeros, 1, padding, fp) != padding)
+        return LDB_ERR_WRITE_DAT;
+
+    return sizeof(ldb_record_dat_t) + entry->data_len + padding;
 }
 
 // append data entry at position obj->dat_end
@@ -569,39 +627,15 @@ static int ldb_append_entry_dat(ldb_impl_t *obj, ldb_range_t *state, ldb_entry_t
     assert(!feof(obj->dat_fp));
     assert(!ferror(obj->dat_fp));
 
-    static const char zeros[sizeof(uintptr_t)] = {0};
-
-    if (entry->data_len != 0 && entry->data == NULL)
-        return LDB_ERR_NODATA;
-
     if (state->max_seqnum != 0 && entry->seqnum != state->max_seqnum + 1)
         return LDB_ERR_SEQNUM;
 
-    ldb_record_dat_t record = {
-        .seqnum = entry->seqnum,
-        .data_len = entry->data_len,
-        .checksum = ldb_checksum_entry(entry)
-    };
+    int64_t len = 0;
 
-    if (fwrite(&record, sizeof(ldb_record_dat_t), 1, obj->dat_fp) != 1)
-        return LDB_ERR_WRITE_DAT;
+    if ((len = ldb_write_record_dat(obj->dat_fp, entry)) < 0)
+        return (int) len;
 
-    obj->dat_end += sizeof(ldb_record_dat_t);
-
-    if (record.data_len)
-    {
-        if (fwrite(entry->data, 1, record.data_len, obj->dat_fp) != record.data_len)
-            return LDB_ERR_WRITE_DAT;
-
-        obj->dat_end += record.data_len;
-
-        size_t padding = ldb_padding(entry->data_len);
-
-        if (fwrite(zeros, 1, padding, obj->dat_fp) != padding)
-            return LDB_ERR_WRITE_DAT;
-
-        obj->dat_end += padding;
-    }
+    obj->dat_end += (size_t)len;
 
     if (state->min_seqnum == 0)
         state->min_seqnum = entry->seqnum;
@@ -782,7 +816,7 @@ static int ldb_open_dat(ldb_impl_t *obj)
 
     pos += sizeof(ldb_header_dat_t);
 
-    if (header.magic_number != LDB_DAT_MAGIC_NUMBER)
+    if (memcmp(header.magic_bytes, LDB_MAGIC_BYTES_DAT, sizeof(header.magic_bytes)) != 0)
         exit_function(LDB_ERR_INVL_DAT);
 
     if (header.format != LDB_FILE_FORMAT)
@@ -872,7 +906,7 @@ static int ldb_open_idx(ldb_impl_t *obj)
 
     pos += sizeof(ldb_header_idx_t);
 
-    if (header.magic_number != LDB_IDX_MAGIC_NUMBER)
+    if (memcmp(header.magic_bytes, LDB_MAGIC_BYTES_IDX, sizeof(header.magic_bytes)) != 0)
         exit_function(LDB_ERR_INVL_IDX);
 
     if (header.format != LDB_FILE_FORMAT)
@@ -2144,83 +2178,118 @@ int ldb_get_meta(ldb_journal_t *obj, char *meta, size_t len)
 }
 
 /**
- * Parse and validate the header.
+ * Read and validate the file header.
  *
- * This is a hidden function for reading journals directly from memory buffers.
+ * This is a hidden function for reading journals directly from file.
  * To use it, declare it explicitly in the corresponding translation unit.
  *
- * @param[in] ptr Pointer to the file data (memory buffer aligned to uintptr_t).
- * @param[in] len Length of the file data.
- * @param[out] metadata Pointer to the location where the metadata pointer will be stored (optional, min length = LDB_METADATA_LEN).
+ * @param[in] fp File pointer, positioned at the beginning of the file.
+ * @param[out] metadata Metadata buffer (can be NULL, min length = LDB_METADATA_LEN)
  * 
- * @return Error code if negative value, 
- *         header length on success.
+ * @return Error code (0 = OK).
  */
-int64_t ldb_parse_header(const char *ptr, size_t len, char *metadata)
+int ldb_read_header_dat(FILE *fp, char *metadata)
 {
-    if (len < sizeof(ldb_header_dat_t))
-        return (int64_t) LDB_ERR_INVL_DAT;
+    if (!fp)
+        return LDB_ERR_ARG;
 
-    ldb_header_dat_t *header = (ldb_header_dat_t *)ptr;
+    if (ferror(fp))
+        return LDB_ERR_READ_DAT;
 
-    if (header->magic_number != LDB_DAT_MAGIC_NUMBER)
-        return (int64_t) LDB_ERR_INVL_DAT;
+    ldb_header_dat_t header;
 
-    if (header->format != LDB_FILE_FORMAT)
-        return (int64_t) LDB_ERR_INVL_DAT;
+    if (fread(&header, sizeof(ldb_header_dat_t), 1, fp) != 1)
+        return LDB_ERR_INVL_DAT;
+
+    if (memcmp(header.magic_bytes, LDB_MAGIC_BYTES_DAT, sizeof(header.magic_bytes)) != 0)
+        return LDB_ERR_INVL_DAT;
+
+    if (header.format != LDB_FILE_FORMAT)
+        return LDB_ERR_INVL_DAT;
 
     if (metadata)
-        memcpy(metadata, &header->metadata[0], LDB_METADATA_LEN);
+        memcpy(metadata, &header.metadata[0], LDB_METADATA_LEN);
 
-    return (int64_t) sizeof(ldb_header_dat_t);
+    return LDB_OK;
 }
 
 /**
- * Parse and validate a record.
+ * Read and validate a journal entry from a file.
  *
- * This is a hidden function for reading journal records directly from memory buffers.
+ * This is a hidden function for reading journals directly from file.
  * To use it, declare it explicitly in the corresponding translation unit.
  *
- * @param[in] ptr Pointer to the input data (memory buffer aligned to uintptr_t).
- * @param[in] len Length of the input data data.
- * @param[out] entry Pointer to the location where the parsed entry will be stored.
+ * The buffer contains the data of the journal entry pointed by entry->data.
+ * If *buffer is set to NULL before the call, then this function will allocate a buffer 
+ * for storing the line the entry data. This buffer should be freed by the user program 
+ * even if this function call failed.
  *
- * @return Error code if negative value,
- *         record length on success.
+ * Alternatively, before calling this function, *buffer can contain a pointer to a 
+ * malloc(3)-allocated buffer *len bytes in size.  If the buffer is not large enough 
+ * to hold the entry data, this function resizes it with realloc(3), updating *buffer 
+ * and *len as necessary.
+ *
+ * In either case, on a successful call, *buffer and *len will be updated to reflect the 
+ * buffer address and allocated size respectively.
+ * 
+ * @param[in] fp File pointer, positioned at the beginning of the entry.
+ * @param[out] entry Entry structure to populate.
+ * @param[out] buf Buffer to store entry data (aligned to uintptr_t, can be NULL).
+ * @param[in,out] len Length of the buffer.
+ *
+ * @return Error code (0 = OK).
+ *         If entry.seqnum == 0, it indicates the end of the journal.
  */
-int64_t ldb_parse_record(const char *ptr, size_t len, ldb_entry_t *entry)
+int ldb_read_entry_dat(FILE *fp, ldb_entry_t *entry, char **buf, size_t *len)
 {
-    if (!entry)
-        return (int64_t) LDB_ERR_ARG;
+    if (!fp || !entry || !buf || !len)
+        return LDB_ERR_ARG;
+
+    if (ferror(fp))
+        return LDB_ERR_READ_DAT;
 
     memset(entry, 0x00, sizeof(ldb_entry_t));
 
-    // Case: truncated record (perhaps due to incomplete write)
-    if (len < sizeof(ldb_record_dat_t))
-        return (int64_t) LDB_ERR_NOT_FOUND;
+    if (feof(fp))
+        return LDB_OK;
 
-    ldb_record_dat_t *record = (ldb_record_dat_t *)ptr;
+    size_t rc;
+    ldb_record_dat_t record;
 
-    // Case: zeroized record (end of journal)
-    if (record->seqnum == 0)
-        return (int64_t) LDB_ERR_NOT_FOUND;
+    if ((rc = fread(&record, sizeof(ldb_record_dat_t), 1, fp)) != 1)
+        return (feof(fp) ? LDB_OK : LDB_ERR_READ_DAT);
 
-    len -= sizeof(ldb_record_dat_t);
+    if (record.seqnum == 0)
+        return LDB_OK;
 
-    // Case: truncated record (perhaps due to incomplete write)
-    if (len < record->data_len)
-        return (int64_t) LDB_ERR_NOT_FOUND;
+    if (*buf == NULL || *len < record.data_len)
+    {
+        char *new_buf = realloc(*buf, record.data_len);
+        if (!new_buf) return LDB_ERR_MEM;
+        *buf = new_buf;
+        *len = record.data_len;
+    }
 
-    entry->seqnum = record->seqnum;
-    entry->data_len = record->data_len;
-    entry->data = (char *)(ptr + sizeof(ldb_record_dat_t));
+    entry->seqnum = record.seqnum;
+    entry->data_len = record.data_len;
+    entry->data = *buf;
+
+    if ((rc = fread(*buf, 1, record.data_len, fp)) != record.data_len) {
+        entry->seqnum = 0;
+        return (feof(fp) ? LDB_OK : LDB_ERR_READ_DAT);
+    }
+
+    size_t padding = ldb_padding(entry->data_len);
+
+    if (padding && fseek(fp, padding, SEEK_CUR) != 0)
+        return LDB_ERR_READ_DAT;
 
     uint32_t checksum = ldb_checksum_entry(entry);
 
-    if (checksum != record->checksum)
-        return (int64_t) LDB_ERR_CHECKSUM;
+    if (checksum != record.checksum)
+        return LDB_ERR_CHECKSUM;
 
-    return (int64_t)(sizeof(ldb_record_dat_t) + record->data_len);
+    return LDB_OK;
 }
 
 #undef LDB_FREE_STR

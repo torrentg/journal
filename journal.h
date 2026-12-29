@@ -152,8 +152,8 @@ SOFTWARE.
 
 #define LDB_EXT_DAT                ".dat"
 #define LDB_EXT_IDX                ".idx"
-#define LDB_DAT_MAGIC_NUMBER       0x74616478656C706EULL
-#define LDB_IDX_MAGIC_NUMBER       0x78646978656C706EULL
+#define LDB_MAGIC_BYTES_DAT        "NPLEXDAT"
+#define LDB_MAGIC_BYTES_IDX        "NPLEXIDX"
 #define LDB_FILE_FORMAT            3
 #define LDB_METADATA_LEN          64
 

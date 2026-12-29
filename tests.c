@@ -278,7 +278,7 @@ void test_open_invl_dat_header(void)
     FILE *fp = NULL;
     ldb_journal_t journal = {0};
     ldb_header_dat_t header = {
-        .magic_number = LDB_DAT_MAGIC_NUMBER,
+        .magic_bytes = {0},
         .format = LDB_FILE_FORMAT,
         .padding = 0,
         .metadata = {0}
@@ -293,14 +293,14 @@ void test_open_invl_dat_header(void)
 
     // invalid magic numer
     fp = fopen("test.dat", "w");
-    header.magic_number = 123;
+    memcpy(header.magic_bytes, "ERRORMGC", sizeof(header.magic_bytes));
     fwrite(&header, sizeof(ldb_header_dat_t), 1, fp);
     fclose(fp);
     TEST_CHECK(ldb_open(&journal, "", "test", 0) == LDB_ERR_INVL_DAT);
 
     // invalid file format
     fp = fopen("test.dat", "w");
-    header.magic_number = LDB_DAT_MAGIC_NUMBER;
+    memcpy(header.magic_bytes, LDB_MAGIC_BYTES_DAT, sizeof(header.magic_bytes));
     header.format = LDB_FILE_FORMAT + 1;
     fwrite(&header, sizeof(ldb_header_dat_t), 1, fp);
     fclose(fp);
